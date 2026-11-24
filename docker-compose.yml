@@ -3,35 +3,37 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    container_name: sistema-audiometria-backend
+    image: api-cdm-python
+    container_name: api-cdm-container
     ports:
-      - "${BACKEND_PORT:-8001}:8000"
+      - "${BACKEND_PORT:-8000}:8000"
     env_file:
       - ./backend/.env
     environment:
       - RUNNING_IN_DOCKER=1
-    restart: unless-stopped
+    restart: always
     networks:
-      - audiometria-net
+      - cdm-net
 
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
       args:
-        # Caminho vazio faz o Axios usar "/api/v1" relativo, roteado pelo proxy reverso do Nginx
+        # Caminho vazio faz o Axios usar "/api/v1" relativo, roteado pelo proxy reverso do Nginx do container
         VITE_API_URL: ""
-    container_name: sistema-audiometria-frontend
+    image: web-cdm-react
+    container_name: web-cdm-container
     ports:
-      - "${FRONTEND_PORT:-5173}:8080"
+      - "${FRONTEND_PORT:-8080}:8080"
     environment:
-      - BACKEND_UPSTREAM=http://backend:8000
+      - BACKEND_UPSTREAM=http://api-cdm-container:8000
     depends_on:
       - backend
-    restart: unless-stopped
+    restart: always
     networks:
-      - audiometria-net
+      - cdm-net
 
 networks:
-  audiometria-net:
+  cdm-net:
     driver: bridge
