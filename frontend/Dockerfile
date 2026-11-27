@@ -1,5 +1,5 @@
 # ── Estágio 1: Build da aplicação React + TypeScript (Vite) ──────────────────
-FROM node:20-alpine AS builder
+FROM docker.io/library/node:20-alpine AS builder
 
 WORKDIR /app
 
@@ -14,7 +14,7 @@ ENV VITE_API_URL=${VITE_API_URL}
 RUN npm run build
 
 # ── Estágio 2: Runtime seguro e leve com Nginx Unprivileged (Non-Root) ───────
-FROM nginxinc/nginx-unprivileged:1.27-alpine AS production
+FROM docker.io/nginxinc/nginx-unprivileged:1.27-alpine AS production
 
 # Endereço padrão do container do backend na rede interna do Docker
 # (pode ser sobrescrito via variável de ambiente no docker-compose)
