@@ -45,8 +45,8 @@ import {
   EXTERNAL_TERAPY_OPTIONS,
   type Area,
 } from './data/listas'
-import { getMe, getPTSDiagnosticosPrincipais, getPTSDiagnosticosArea, getPTSDiagnosticosTerapeuticos, getPTSEspecialidades, getPTSItensMultidisciplinar, getPTSTerapiasIndicadas, getPTSInstrumentosAvaliacao, getPTSProtocolosAplicados, finalizarPTS, cancelarPTS, savePTS, updatePTS, getPTSById, getCondutaInterdisciplinarStatus, getPTSObjetivosAnteriores } from '@/api'
-import type { CondutaInterdisciplinarStatus, PtsProtocoloAplicado } from '@/api/ptsService'
+import { getMe, getPTSDiagnosticosPrincipais, getPTSDiagnosticosArea, getPTSDiagnosticosTerapeuticos, getPTSEspecialidades, getPTSItensMultidisciplinar, getPTSTerapiasIndicadas, getPTSInstrumentosAvaliacao, getPTSProtocolosAplicados, getPTSRestricoesTerapia, finalizarPTS, cancelarPTS, savePTS, updatePTS, getPTSById, getCondutaInterdisciplinarStatus, getPTSObjetivosAnteriores } from '@/api'
+import type { CondutaInterdisciplinarStatus, PtsProtocoloAplicado, PtsRestricoesTerapia } from '@/api/ptsService'
 import type { User } from '@/types'
 import { useAuth, useLayoutControls } from '@/contexts'
 import { UserProfileDropdown } from '@/components/Header/UserProfileDropdown'
@@ -280,6 +280,7 @@ export default function PTSPage() {
   const [instrumentoRows, setInstrumentoRows] = useState<InstrumentoRow[]>([{ key: 1, diagnostico: undefined, calculo: undefined }])
   const [protocolosAplicados, setProtocolosAplicados] = useState<PtsProtocoloAplicado[]>([])
   const [protocolosLoading, setProtocolosLoading] = useState(false)
+  const [restricoesTerapia, setRestricoesTerapia] = useState<PtsRestricoesTerapia | null>(null)
   const [condutaStatus, setCondutaStatus] = useState<CondutaInterdisciplinarStatus | null>(null)
   const [condutaStatusLoading, setCondutaStatusLoading] = useState(false)
   const [salvandoPTS, setSalvandoPTS] = useState(false)
@@ -350,6 +351,24 @@ export default function PTSPage() {
   const prazoEstimado = Form.useWatch('intervencao_prazo', form)
   // Observador reativo para vigência (necessário para passar ao ObjetivosEspecialidades)
   const vigenciaAtual = Form.useWatch('pts_vigencia', form)
+
+  // Consulta restrições de terapia/modalidade caso o profissional já tenha PTS finalizado
+  // para este paciente nesta vigência (blindagem do 2º PTS de Psicologia)
+  useEffect(() => {
+    if (!paciente.cd_paciente || ptsFinalizado) return
+    let cancelado = false
+    const vig = vigenciaAtual || calcularVigenciaAtual()
+    getPTSRestricoesTerapia(paciente.cd_paciente, vig, idPtsSalvo)
+      .then((res) => {
+        if (!cancelado) setRestricoesTerapia(res)
+      })
+      .catch(() => {
+        if (!cancelado) setRestricoesTerapia(null)
+      })
+    return () => {
+      cancelado = true
+    }
+  }, [paciente.cd_paciente, vigenciaAtual, idPtsSalvo, ptsFinalizado])
   // Observadores para "Não se aplica" que desabilitam outras opções
   const condNaoSeAplica = Form.useWatch('cond_nao_se_aplica', form)
   const opmeNaoSeAplica = Form.useWatch('opme_nao_se_aplica', form)
@@ -655,10 +674,47 @@ export default function PTSPage() {
     grau: grauArea[area],
   }))
 
+  const classificarModalidade = (tipo: string | undefined): 'INDIVIDUAL' | 'GRUPO' | 'PADRAO' => {
+    const val = (tipo || '').trim().toUpperCase()
+    if (!val) return 'PADRAO'
+    if (val === 'INDIVIDUAL' || val === '01') return 'INDIVIDUAL'
+    return 'GRUPO'
+  }
+
   const validarTerapias = (lista: TerapiaRow[]) => {
     if (!lista || lista.length === 0) return { temErro: true, mensagem: 'É necessário prescrever pelo menos uma terapia indicada.' }
     const incompleta = lista.some(t => !t.cd_terapia || !t.tipo_atendimento || !t.periodicidade || !t.qtde_sessoes)
     if (incompleta) return { temErro: true, mensagem: 'Por favor, preencha todos os campos (Terapia, Tipo de Atendimento, Periodicidade e Qtde. Sessões) das terapias indicadas (Seção 20).' }
+
+    // Blindagens do 2º PTS na mesma vigência (Psicologia)
+    if (restricoesTerapia?.possui_pts_finalizado) {
+      const cdsUsados = new Set((restricoesTerapia.cd_terapias_usadas || []).map((c) => String(c).trim()))
+      const modsUsadas = new Set((restricoesTerapia.modalidades_usadas || []).map((m) => m.toUpperCase()))
+
+      for (const t of lista) {
+        const cdAtual = String(t.cd_terapia || '').trim()
+        if (cdAtual && cdsUsados.has(cdAtual)) {
+          return {
+            temErro: true,
+            mensagem: `Não é permitido utilizar o mesmo item de terapia: já existe um PTS finalizado por você para este paciente nesta vigência com "${t.terapia || cdAtual}". Selecione um item diferente.`,
+          }
+        }
+        const modAtual = classificarModalidade(t.tipo_atendimento)
+        if (modAtual === 'INDIVIDUAL' && modsUsadas.has('INDIVIDUAL')) {
+          return {
+            temErro: true,
+            mensagem: 'Já existe um PTS finalizado na modalidade Individual para este paciente nesta vigência. Para o 2º PTS, selecione apenas atendimento em Grupo.',
+          }
+        }
+        if (modAtual === 'GRUPO' && modsUsadas.has('GRUPO')) {
+          return {
+            temErro: true,
+            mensagem: 'Já existe um PTS finalizado na modalidade em Grupo para este paciente nesta vigência. Não é permitido mais de um PTS em Grupo; selecione atendimento Individual.',
+          }
+        }
+      }
+    }
+
     return { temErro: false }
   }
 
@@ -2255,6 +2311,21 @@ export default function PTSPage() {
           style={{ marginBottom: 16 }}
           styles={{ body: { padding: 0 } }}
         >
+          {!ptsFinalizado && restricoesTerapia?.possui_pts_finalizado && (
+            <div style={{ padding: '12px 16px', borderBottom: '1px solid #f0f0f0' }}>
+              <Alert
+                type="info"
+                showIcon
+                message="Blindagem de 2º PTS na mesma vigência"
+                description={(() => {
+                  const anterior = restricoesTerapia.pts_finalizados[0]
+                  const modAnterior = anterior?.ds_modalidade === 'INDIVIDUAL' ? 'Individual' : anterior?.ds_modalidade === 'GRUPO' ? 'Grupo' : anterior?.ds_tipo_atendimento || ''
+                  const proximaMod = anterior?.ds_modalidade === 'INDIVIDUAL' ? 'em Grupo' : anterior?.ds_modalidade === 'GRUPO' ? 'Individual' : 'diferente'
+                  return `Você já possui um PTS finalizado para este paciente nesta vigência com "${anterior?.ds_terapia || 'terapia já registrada'}" (${modAnterior}). Para finalizar este 2º PTS, selecione um item de terapia diferente e a modalidade ${proximaMod}.`
+                })()}
+              />
+            </div>
+          )}
           <Table<TerapiaRow>
             dataSource={terapias}
             rowKey="key"
@@ -2265,63 +2336,99 @@ export default function PTSPage() {
               {
                 title: 'Terapia',
                 dataIndex: 'terapia',
-                render: (_: unknown, row) => (
-                  <Select
-                    style={{ width: '100%' }}
-                    placeholder="Selecione..."
-                    aria-label="Terapia indicada"
-                    status={errosTerapias && !row.cd_terapia ? 'error' : undefined}
-                    allowClear
-                    showSearch
-                    optionFilterProp="label"
-                    options={opcoesTerapiasIndicadas.map((e) => ({ label: e.ds, value: e.cd }))}
-                    value={row.cd_terapia}
-                    disabled={ptsFinalizado}
-                    onChange={(cd) => {
-                      const item = opcoesTerapiasIndicadas.find((e) => e.cd === cd)
-                      setTerapias((prev) => prev.map((r) => r.key === row.key ? { ...r, cd_terapia: cd, terapia: item?.ds } : r))
-                    }}
-                  />
-                ),
+                render: (_: unknown, row) => {
+                  const cdsUsados = new Set(
+                    (!ptsFinalizado && restricoesTerapia?.possui_pts_finalizado
+                      ? restricoesTerapia.cd_terapias_usadas
+                      : []
+                    ).map((c) => String(c).trim())
+                  )
+                  const itemDuplicado = !!row.cd_terapia && cdsUsados.has(String(row.cd_terapia).trim())
+                  return (
+                    <Select
+                      style={{ width: '100%' }}
+                      placeholder="Selecione..."
+                      aria-label="Terapia indicada"
+                      status={(errosTerapias && !row.cd_terapia) || itemDuplicado ? 'error' : undefined}
+                      allowClear
+                      showSearch
+                      optionFilterProp="label"
+                      options={opcoesTerapiasIndicadas.map((e) => {
+                        const usado = cdsUsados.has(String(e.cd).trim())
+                        return {
+                          label: usado ? `${e.ds} (Já utilizado no 1º PTS)` : e.ds,
+                          value: e.cd,
+                          disabled: usado,
+                        }
+                      })}
+                      value={row.cd_terapia}
+                      disabled={ptsFinalizado}
+                      onChange={(cd) => {
+                        const item = opcoesTerapiasIndicadas.find((e) => e.cd === cd)
+                        setTerapias((prev) => prev.map((r) => r.key === row.key ? { ...r, cd_terapia: cd, terapia: item?.ds } : r))
+                      }}
+                    />
+                  )
+                },
               },
               {
                 title: 'Tipo de Atendimento',
                 dataIndex: 'tipo_atendimento',
-                width: 180,
-                render: (_: unknown, row) => (
-                  <Select
-                    style={{ width: '100%' }}
-                    placeholder="Selecione..."
-                    aria-label="Tipo de atendimento da terapia"
-                    status={errosTerapias && !row.tipo_atendimento ? 'error' : undefined}
-                    allowClear
-                    options={TIPOS_ATENDIMENTO.map(o => ({ label: o.label, value: o.label }))}
-                    value={row.tipo_atendimento}
-                    disabled={ptsFinalizado}
-                    onChange={(v) => {
-                      setTerapias((prev) => prev.map((r) => {
-                        if (r.key === row.key) {
-                          const meses = obterMesesPrazo(prazoEstimado)
-                          let novaQtde = r.qtde_sessoes
-                          
-                          // Sugere quantidade apenas se tiver prazo definido
-                          if (meses > 0 && v) {
-                            if (r.periodicidade === 'Semanal') novaQtde = meses * 4
-                            else if (r.periodicidade === 'Quinzenal') novaQtde = meses * 2
-                            else if (r.periodicidade === 'Mensal') novaQtde = meses * 1
-                            else if (r.periodicidade === 'Bimestral') novaQtde = Math.ceil(meses / 2)
-                            else if (r.periodicidade === 'Trimestral') novaQtde = Math.ceil(meses / 3)
-                            else if (r.periodicidade === 'Semestral') novaQtde = Math.ceil(meses / 6)
-                            else if (r.periodicidade === 'Anual') novaQtde = 1
-                          }
-
-                          return { ...r, tipo_atendimento: v, qtde_sessoes: novaQtde }
+                width: 210,
+                render: (_: unknown, row) => {
+                  const modsUsadas = new Set(
+                    (!ptsFinalizado && restricoesTerapia?.possui_pts_finalizado
+                      ? restricoesTerapia.modalidades_usadas
+                      : []
+                    ).map((m) => m.toUpperCase())
+                  )
+                  const modAtual = classificarModalidade(row.tipo_atendimento)
+                  const modConflito =
+                    (modAtual === 'INDIVIDUAL' && modsUsadas.has('INDIVIDUAL')) ||
+                    (modAtual === 'GRUPO' && modsUsadas.has('GRUPO'))
+                  return (
+                    <Select
+                      style={{ width: '100%' }}
+                      placeholder="Selecione..."
+                      aria-label="Tipo de atendimento da terapia"
+                      status={(errosTerapias && !row.tipo_atendimento) || modConflito ? 'error' : undefined}
+                      allowClear
+                      options={TIPOS_ATENDIMENTO.map((o) => {
+                        const isInd = o.value === '01' || o.label.toUpperCase() === 'INDIVIDUAL'
+                        const bloqueado = (isInd && modsUsadas.has('INDIVIDUAL')) || (!isInd && modsUsadas.has('GRUPO'))
+                        return {
+                          label: bloqueado ? `${o.label} (Indisponível — 1º PTS)` : o.label,
+                          value: o.label,
+                          disabled: bloqueado,
                         }
-                        return r
-                      }))
-                    }}
-                  />
-                ),
+                      })}
+                      value={row.tipo_atendimento}
+                      disabled={ptsFinalizado}
+                      onChange={(v) => {
+                        setTerapias((prev) => prev.map((r) => {
+                          if (r.key === row.key) {
+                            const meses = obterMesesPrazo(prazoEstimado)
+                            let novaQtde = r.qtde_sessoes
+
+                            // Sugere quantidade apenas se tiver prazo definido
+                            if (meses > 0 && v) {
+                              if (r.periodicidade === 'Semanal') novaQtde = meses * 4
+                              else if (r.periodicidade === 'Quinzenal') novaQtde = meses * 2
+                              else if (r.periodicidade === 'Mensal') novaQtde = meses * 1
+                              else if (r.periodicidade === 'Bimestral') novaQtde = Math.ceil(meses / 2)
+                              else if (r.periodicidade === 'Trimestral') novaQtde = Math.ceil(meses / 3)
+                              else if (r.periodicidade === 'Semestral') novaQtde = Math.ceil(meses / 6)
+                              else if (r.periodicidade === 'Anual') novaQtde = 1
+                            }
+
+                            return { ...r, tipo_atendimento: v, qtde_sessoes: novaQtde }
+                          }
+                          return r
+                        }))
+                      }}
+                    />
+                  )
+                },
               },
               {
                 title: 'Periodicidade',

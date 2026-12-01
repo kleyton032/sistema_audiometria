@@ -71,6 +71,7 @@ def pts_to_dict(pts: PTS) -> dict:
         "usuario_nr_conselho": (pts.usuario.prestador.ds_codigo_conselho if pts.usuario and pts.usuario.prestador else (pts.usuario.nr_conselho if pts.usuario else None)),
         "fl_finalizado": getattr(pts, "fl_finalizado", 0) or 0,
         "ds_vigencia":   pts.ds_vigencia,
+        "ds_modalidade": getattr(pts, "ds_modalidade", None),
         # Campos escalares do formulário
         "queixa_principal":          pts.ds_queixa_principal,
         "def_associada_visual":      bool(pts.fl_def_visual),
@@ -179,33 +180,269 @@ def get_pts_by_id(db: Session, id_pts: int) -> PTS | None:
     )
 
 
-def get_pts_status_batch(db: Session, cd_pacientes: list[str], vigencia: str, id_usuario: int) -> dict:
+class PTSValidationError(Exception):
+    """Erro de regra de negócio ao salvar/atualizar/finalizar um PTS."""
+
+
+def usuario_permite_multiplo_pts(user) -> bool:
+    """
+    Define quais especialidades podem elaborar até 2 PTS ativos por paciente
+    na mesma vigência (1 Individual + 1 em Grupo).
+    Escopo atual: Psicologia (cd_tip_presta = 10 ou especialidade contendo PSICOLOG).
+    """
+    if not user:
+        return False
+    prestador = getattr(user, "prestador", None)
+    if prestador is not None:
+        if getattr(prestador, "cd_tip_presta", None) == 10:
+            return True
+        nm_tip = (getattr(prestador, "nm_tip_presta", None) or "").upper()
+        if "PSICOLOG" in nm_tip:
+            return True
+    ds_esp = (getattr(user, "ds_especialidade", None) or "").upper()
+    return "PSICOLOG" in ds_esp
+
+
+def normalizar_modalidade(tipo_atendimento: str | None) -> str:
+    """
+    Classifica o tipo de atendimento da terapia em 'INDIVIDUAL', 'GRUPO' ou 'PADRAO'.
+    'Individual' / '01' -> 'INDIVIDUAL'
+    'Dupla', 'Grupo 3'..'Grupo 10' / '02'..'10' -> 'GRUPO'
+    """
+    val = (tipo_atendimento or "").strip().upper()
+    if not val:
+        return "PADRAO"
+    if val in ("INDIVIDUAL", "01"):
+        return "INDIVIDUAL"
+    return "GRUPO"
+
+
+def _modalidade_de_pts(pts_obj: PTS) -> str:
+    """Resolve a modalidade de um PTS existente (coluna DS_MODALIDADE ou 1ª terapia)."""
+    mod = (getattr(pts_obj, "ds_modalidade", None) or "").strip().upper()
+    if mod in ("INDIVIDUAL", "GRUPO"):
+        return mod
+    for t in getattr(pts_obj, "terapias_indicadas", []) or []:
+        if t.ds_tipo_atendimento:
+            return normalizar_modalidade(t.ds_tipo_atendimento)
+    return "PADRAO"
+
+
+def _extrair_terapias_payload(pts_data: PTSCreate) -> list[tuple[str | None, str | None, str | None]]:
+    """Extrai (cd_terapia, ds_terapia, tipo_atendimento) das terapias preenchidas no payload."""
+    itens: list[tuple[str | None, str | None, str | None]] = []
+    for t in pts_data.terapias_indicadas or []:
+        if t.cd_terapia or t.terapia:
+            itens.append((
+                str(t.cd_terapia).strip() if t.cd_terapia is not None else None,
+                t.terapia,
+                t.tipo_atendimento,
+            ))
+    return itens
+
+
+def get_restricoes_terapia_pts(
+    db: Session,
+    cd_paciente: str,
+    vigencia: str,
+    id_usuario: int,
+    user=None,
+    id_pts_excluir: int | None = None,
+) -> dict:
+    """
+    Retorna os PTS finalizados do profissional para o paciente na vigência,
+    listando os códigos de terapia e modalidades já utilizados (para blindagem no 2º PTS).
+    """
+    from sqlalchemy.orm import joinedload
+
+    q = (
+        db.query(PTS)
+        .options(joinedload(PTS.terapias_indicadas))
+        .filter(
+            PTS.cd_paciente == str(cd_paciente),
+            PTS.ds_vigencia == vigencia,
+            PTS.id_usuario == id_usuario,
+            PTS.fl_ativo == 1,
+            PTS.fl_finalizado == 1,
+        )
+    )
+    if id_pts_excluir is not None and id_pts_excluir > 0:
+        q = q.filter(PTS.id_pts != id_pts_excluir)
+
+    rows = q.order_by(PTS.dt_criacao.asc(), PTS.id_pts.asc()).all()
+
+    pts_finalizados: list[dict] = []
+    cd_terapias_usadas: list[str] = []
+    ds_terapias_usadas: list[str] = []
+    modalidades_usadas: list[str] = []
+
+    for row in rows:
+        mod = _modalidade_de_pts(row)
+        primeira_terapia = (row.terapias_indicadas or [None])[0]
+        cd_t = str(primeira_terapia.cd_terapia).strip() if (primeira_terapia and primeira_terapia.cd_terapia) else None
+        ds_t = primeira_terapia.ds_terapia if primeira_terapia else None
+        ds_tipo = primeira_terapia.ds_tipo_atendimento if primeira_terapia else None
+
+        pts_finalizados.append({
+            "id_pts": row.id_pts,
+            "ds_modalidade": mod,
+            "cd_terapia": cd_t,
+            "ds_terapia": ds_t,
+            "ds_tipo_atendimento": ds_tipo,
+        })
+        if mod in ("INDIVIDUAL", "GRUPO") and mod not in modalidades_usadas:
+            modalidades_usadas.append(mod)
+        for t in row.terapias_indicadas or []:
+            if t.cd_terapia:
+                c = str(t.cd_terapia).strip()
+                if c not in cd_terapias_usadas:
+                    cd_terapias_usadas.append(c)
+            if t.ds_terapia and t.ds_terapia not in ds_terapias_usadas:
+                ds_terapias_usadas.append(t.ds_terapia)
+
+    return {
+        "permite_multiplo_pts": usuario_permite_multiplo_pts(user),
+        "possui_pts_finalizado": len(pts_finalizados) > 0,
+        "pts_finalizados": pts_finalizados,
+        "cd_terapias_usadas": cd_terapias_usadas,
+        "ds_terapias_usadas": ds_terapias_usadas,
+        "modalidades_usadas": modalidades_usadas,
+    }
+
+
+def validar_regras_multiplo_pts(
+    db: Session,
+    *,
+    cd_paciente: str,
+    vigencia: str,
+    id_usuario: int,
+    user,
+    terapias_itens: list[tuple[str | None, str | None, str | None]],
+    id_pts_atual: int | None = None,
+) -> None:
+    """
+    Aplica as blindagens de negócio para múltiplos PTS na mesma vigência:
+    - Apenas Psicologia pode ter até 2 PTS ativos (1 Individual + 1 em Grupo).
+    - Não permite repetir o mesmo item de terapia (cd_terapia) de outro PTS ativo/finalizado.
+    - Não permite repetir a mesma modalidade (Individual com Individual, ou Grupo com Grupo).
+    """
+    from sqlalchemy.orm import joinedload
+
+    q = (
+        db.query(PTS)
+        .options(joinedload(PTS.terapias_indicadas))
+        .filter(
+            PTS.cd_paciente == str(cd_paciente),
+            PTS.ds_vigencia == vigencia,
+            PTS.id_usuario == id_usuario,
+            PTS.fl_ativo == 1,
+        )
+    )
+    if id_pts_atual is not None:
+        q = q.filter(PTS.id_pts != id_pts_atual)
+
+    outros_ativos = q.all()
+    if not outros_ativos:
+        return
+
+    if not usuario_permite_multiplo_pts(user):
+        raise PTSValidationError(
+            "Já existe um PTS ativo para este paciente nesta vigência. "
+            "Apenas profissionais de Psicologia podem registrar um 2º PTS em modalidade distinta (Individual e Grupo)."
+        )
+
+    if len(outros_ativos) >= 2:
+        raise PTSValidationError(
+            "Limite atingido: já existem 2 PTS ativos (Individual e em Grupo) para este paciente nesta vigência."
+        )
+
+    for outro in outros_ativos:
+        outro_mod = _modalidade_de_pts(outro)
+        outro_cds = {
+            str(t.cd_terapia).strip(): (t.ds_terapia or str(t.cd_terapia))
+            for t in (outro.terapias_indicadas or [])
+            if t.cd_terapia
+        }
+        status_label = "finalizado" if (getattr(outro, "fl_finalizado", 0) or 0) == 1 else "em andamento"
+
+        for cd_t, ds_t, tipo_atend in terapias_itens:
+            if cd_t and cd_t in outro_cds:
+                nome_terapia = ds_t or outro_cds[cd_t]
+                raise PTSValidationError(
+                    f"Não é permitido utilizar o mesmo item de terapia: já existe um PTS {status_label} "
+                    f"por você para este paciente nesta vigência com '{nome_terapia}'. "
+                    "Selecione um item de agendamento/terapia diferente."
+                )
+
+            mod_atual = normalizar_modalidade(tipo_atend)
+            if mod_atual in ("INDIVIDUAL", "GRUPO") and outro_mod == mod_atual:
+                if outro_mod == "INDIVIDUAL":
+                    raise PTSValidationError(
+                        f"Já existe um PTS {status_label} na modalidade Individual para este paciente nesta vigência. "
+                        "Para este 2º PTS, selecione apenas atendimento em Grupo."
+                    )
+                raise PTSValidationError(
+                    f"Já existe um PTS {status_label} na modalidade em Grupo para este paciente nesta vigência. "
+                    "Não é permitido registrar mais de um PTS em Grupo para o mesmo paciente; selecione atendimento Individual."
+                )
+
+
+def get_pts_status_batch(
+    db: Session,
+    cd_pacientes: list[str],
+    vigencia: str,
+    id_usuario: int,
+    permite_multiplo: bool = False,
+) -> dict:
     from sqlalchemy.orm import joinedload
     from app.db.models import User
 
     rows = (
         db.query(PTS)
-        .options(joinedload(PTS.usuario).joinedload(User.prestador))
+        .options(
+            joinedload(PTS.usuario).joinedload(User.prestador),
+            joinedload(PTS.terapias_indicadas),
+        )
         .filter(
             PTS.cd_paciente.in_(cd_pacientes),
             PTS.ds_vigencia == vigencia,
             PTS.fl_ativo == 1,
         )
+        .order_by(PTS.dt_criacao.asc(), PTS.id_pts.asc())
         .all()
     )
 
-    resultado = {cd: {"meu_pts": None, "outros_pts": []} for cd in cd_pacientes}
+    resultado = {
+        cd: {
+            "meu_pts": None,
+            "meus_pts": [],
+            "pode_criar_segundo_pts": False,
+            "outros_pts": [],
+        }
+        for cd in cd_pacientes
+    }
 
     for row in rows:
         if row.cd_paciente not in resultado:
-            resultado[row.cd_paciente] = {"meu_pts": None, "outros_pts": []}
-            
+            resultado[row.cd_paciente] = {
+                "meu_pts": None,
+                "meus_pts": [],
+                "pode_criar_segundo_pts": False,
+                "outros_pts": [],
+            }
+
         if row.id_usuario == id_usuario:
-            resultado[row.cd_paciente]["meu_pts"] = {
+            primeira_terapia = (row.terapias_indicadas or [None])[0]
+            item_meu = {
                 "id_pts": row.id_pts,
                 "fl_finalizado": getattr(row, "fl_finalizado", 0) or 0,
-                "dt_criacao": row.dt_criacao.strftime('%d/%m/%Y %H:%M') if row.dt_criacao else None
+                "dt_criacao": row.dt_criacao.strftime('%d/%m/%Y %H:%M') if row.dt_criacao else None,
+                "ds_modalidade": _modalidade_de_pts(row),
+                "cd_terapia": str(primeira_terapia.cd_terapia).strip() if (primeira_terapia and primeira_terapia.cd_terapia) else None,
+                "ds_terapia": primeira_terapia.ds_terapia if primeira_terapia else None,
+                "ds_tipo_atendimento": primeira_terapia.ds_tipo_atendimento if primeira_terapia else None,
             }
+            resultado[row.cd_paciente]["meus_pts"].append(item_meu)
         else:
             nome = row.usuario.nm_usuario.split(' ')[0] if row.usuario and row.usuario.nm_usuario else "Profissional"
             esp = None
@@ -214,12 +451,23 @@ def get_pts_status_batch(db: Session, cd_pacientes: list[str], vigencia: str, id
                     esp = row.usuario.prestador.nm_tip_presta
                 else:
                     esp = row.usuario.ds_especialidade
-            
+
             resultado[row.cd_paciente]["outros_pts"].append({
                 "nm_profissional": nome,
                 "ds_especialidade": esp or "Especialidade não informada",
-                "fl_finalizado": getattr(row, "fl_finalizado", 0) or 0
+                "fl_finalizado": getattr(row, "fl_finalizado", 0) or 0,
             })
+
+    for cd, info in resultado.items():
+        meus = info["meus_pts"]
+        if meus:
+            # Retrocompatibilidade: prioriza rascunho em andamento, senão o mais recente finalizado
+            rascunho = next((p for p in meus if p["fl_finalizado"] != 1), None)
+            info["meu_pts"] = rascunho or meus[-1]
+            finalizados_count = sum(1 for p in meus if p["fl_finalizado"] == 1)
+            info["pode_criar_segundo_pts"] = bool(
+                permite_multiplo and finalizados_count == 1 and rascunho is None and len(meus) < 2
+            )
 
     return resultado
 
@@ -305,25 +553,51 @@ def _inserir_filhos(db: Session, id_pts: int, vigencia: str, pts_data: PTSCreate
             ))
 
 
-def create_pts(db: Session, pts_data: PTSCreate, id_usuario: int) -> PTS:
+def create_pts(db: Session, pts_data: PTSCreate, id_usuario: int, user=None) -> PTS:
     vigencia = pts_data.pts_vigencia or calcular_vigencia()
+    terapias_itens = _extrair_terapias_payload(pts_data)
+    modalidade = normalizar_modalidade(terapias_itens[0][2]) if terapias_itens else "PADRAO"
 
-    # Tenta localizar um PTS já existente para este profissional, paciente e vigência (Upsert)
-    existente = db.query(PTS).filter(
-        PTS.cd_paciente == pts_data.cd_paciente,
-        PTS.ds_vigencia == vigencia,
-        PTS.id_usuario == id_usuario,
-        PTS.fl_ativo == 1
-    ).first()
+    if usuario_permite_multiplo_pts(user):
+        # Para Psicologia: se já existe um rascunho em andamento, atualiza esse rascunho
+        rascunho = db.query(PTS).filter(
+            PTS.cd_paciente == pts_data.cd_paciente,
+            PTS.ds_vigencia == vigencia,
+            PTS.id_usuario == id_usuario,
+            PTS.fl_ativo == 1,
+            PTS.fl_finalizado == 0,
+        ).first()
+        if rascunho:
+            return update_pts(db, rascunho.id_pts, pts_data, user=user)
 
-    if existente:
-        return update_pts(db, existente.id_pts, pts_data)
+        # Valida blindagens contra o(s) PTS já finalizado(s) antes de criar o 2º PTS
+        validar_regras_multiplo_pts(
+            db,
+            cd_paciente=str(pts_data.cd_paciente or ""),
+            vigencia=vigencia,
+            id_usuario=id_usuario,
+            user=user,
+            terapias_itens=terapias_itens,
+            id_pts_atual=None,
+        )
+    else:
+        # Demais especialidades: mantém Upsert de 1 único PTS ativo por paciente/vigência/profissional
+        existente = db.query(PTS).filter(
+            PTS.cd_paciente == pts_data.cd_paciente,
+            PTS.ds_vigencia == vigencia,
+            PTS.id_usuario == id_usuario,
+            PTS.fl_ativo == 1
+        ).first()
+
+        if existente:
+            return update_pts(db, existente.id_pts, pts_data, user=user)
 
     db_pts = PTS(
         cd_paciente=pts_data.cd_paciente,
         nr_atendimento=pts_data.nr_atendimento,
         id_usuario=id_usuario,
         ds_vigencia=vigencia,
+        ds_modalidade=modalidade,
         ds_queixa_principal=pts_data.queixa_principal,
         fl_def_visual=int(pts_data.def_associada_visual),
         fl_def_intelectual=int(pts_data.def_associada_intelectual),
@@ -383,17 +657,32 @@ def create_pts(db: Session, pts_data: PTSCreate, id_usuario: int) -> PTS:
     return db_pts
 
 
-def update_pts(db: Session, id_pts: int, pts_data: PTSCreate) -> PTS:
+def update_pts(db: Session, id_pts: int, pts_data: PTSCreate, user=None) -> PTS:
     db_pts = db.query(PTS).filter(PTS.id_pts == id_pts).first()
     if db_pts is None:
         raise ValueError(f"PTS {id_pts} não encontrado")
 
-    vigencia = pts_data.pts_vigencia or calcular_vigencia()
+    vigencia = pts_data.pts_vigencia or db_pts.ds_vigencia or calcular_vigencia()
+    terapias_itens = _extrair_terapias_payload(pts_data)
+    modalidade = normalizar_modalidade(terapias_itens[0][2]) if terapias_itens else "PADRAO"
+
+    if user is not None:
+        validar_regras_multiplo_pts(
+            db,
+            cd_paciente=str(db_pts.cd_paciente or pts_data.cd_paciente or ""),
+            vigencia=vigencia,
+            id_usuario=db_pts.id_usuario,
+            user=user,
+            terapias_itens=terapias_itens,
+            id_pts_atual=id_pts,
+        )
 
     # Atualiza nr_atendimento para manter o vínculo com o atendimento atual,
     # garantindo que o status-batch encontre o PTS pelo cd_atendimento do dia.
     if pts_data.nr_atendimento:
         db_pts.nr_atendimento = pts_data.nr_atendimento
+
+    db_pts.ds_modalidade = modalidade
 
     db_pts.ds_queixa_principal = pts_data.queixa_principal
     db_pts.fl_def_visual = int(pts_data.def_associada_visual)

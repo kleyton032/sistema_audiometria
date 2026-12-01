@@ -22,6 +22,7 @@ import {
   InfoCircleOutlined,
   LeftOutlined,
   MinusCircleOutlined,
+  PlusOutlined,
   RightOutlined,
   SearchOutlined,
   SwapOutlined,
@@ -30,7 +31,7 @@ import dayjs, { type Dayjs } from 'dayjs'
 import 'dayjs/locale/pt-br'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { getAgendaDoPacientes, type AgendaItem } from '@/api/agendaService'
-import { getPTSStatusBatch, type PtsStatusBatchItem, type OutroPtsStatus } from '@/api/ptsService'
+import { getPTSStatusBatch, type PtsStatusBatchItem, type OutroPtsStatus, type MeuPtsItem } from '@/api/ptsService'
 import { PtsHistoryTimeline } from '../../components/PTS/PtsHistoryTimeline'
 import { useAuth } from '@/contexts'
 import { parseBrDate, DATE_PICKER_FORMATS } from '@/utils/dateUtils'
@@ -126,11 +127,19 @@ function PillAtendimento({ record }: { record: AgendaItem }) {
   )
 }
 
+function formatModalidadeCurta(mod?: string): string {
+  const m = (mod || '').toUpperCase()
+  if (m === 'INDIVIDUAL') return 'Individual'
+  if (m === 'GRUPO') return 'Grupo'
+  return ''
+}
+
 function PillSituacaoPts({ status }: { status: PtsStatusBatchItem | null }) {
   const meuPts = status?.meu_pts
+  const meusPts = status?.meus_pts && status.meus_pts.length > 0 ? status.meus_pts : meuPts ? [meuPts] : []
   const outrosPts = status?.outros_pts || []
   const finalizado = meuPts?.fl_finalizado === 1
-  const temPTS = meuPts != null
+  const temPTS = meusPts.length > 0
 
   const base: CSSProperties = {
     display: 'inline-flex',
@@ -190,16 +199,52 @@ function PillSituacaoPts({ status }: { status: PtsStatusBatchItem | null }) {
     )
   }
 
+  if (meusPts.length > 1) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4, justifySelf: 'start', minWidth: 0 }}>
+        {meusPts.map((item) => {
+          const isFin = item.fl_finalizado === 1
+          const modLabel = formatModalidadeCurta(item.ds_modalidade)
+          return (
+            <div
+              key={item.id_pts}
+              role="status"
+              aria-label={`Situação do PTS ${modLabel}: ${isFin ? 'Finalizado' : 'Em andamento'}`}
+              style={{
+                ...base,
+                minHeight: 26,
+                fontSize: 12,
+                background: isFin ? '#e4f3e9' : '#eceffb',
+              }}
+            >
+              {isFin ? (
+                <CheckCircleOutlined style={{ fontSize: 13, color: '#1b6b3a' }} />
+              ) : (
+                <EditOutlined style={{ fontSize: 13, color: '#5568d3' }} />
+              )}
+              <span>
+                {modLabel ? `${modLabel}: ` : ''}
+                {isFin ? 'Finalizado' : 'Em andamento'}
+              </span>
+            </div>
+          )
+        })}
+        {multiTag}
+      </div>
+    )
+  }
+
   if (finalizado) {
+    const modLabel = formatModalidadeCurta(meuPts?.ds_modalidade)
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 4, justifySelf: 'start', minWidth: 0 }}>
         <div
           role="status"
-          aria-label="Situação do PTS: Finalizado"
+          aria-label={`Situação do PTS: Finalizado${modLabel ? ` (${modLabel})` : ''}`}
           style={{ ...base, background: '#e4f3e9' }}
         >
           <CheckCircleOutlined style={{ fontSize: 14, color: '#1b6b3a' }} />
-          <span>Finalizado</span>
+          <span>Finalizado{status?.pode_criar_segundo_pts && modLabel ? ` (${modLabel})` : ''}</span>
         </div>
         {meuPts?.dt_criacao && (
           <span style={{ color: '#44525e', fontSize: 12, lineHeight: 1.3 }}>
@@ -352,7 +397,7 @@ export default function PtsPacientesPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  function abrirPTS(record: AgendaItem) {
+  function abrirPTS(record: AgendaItem, ptsEspecifico?: MeuPtsItem | null, criarNovo = false) {
     if (isConsulta) {
       notification.info({
         message: 'Modo Somente Consulta',
@@ -364,7 +409,7 @@ export default function PtsPacientesPage() {
     }
 
     const status = record.cd_paciente != null ? ptsStatus[String(record.cd_paciente)] : null
-    const meuPts = status?.meu_pts
+    const meuPts = criarNovo ? null : (ptsEspecifico ?? status?.meu_pts)
     const outrosPts = status?.outros_pts || []
 
     const navegar = () => {
@@ -379,7 +424,7 @@ export default function PtsPacientesPage() {
       })
     }
 
-    if (!meuPts && outrosPts.length > 0) {
+    if (!criarNovo && !meuPts && outrosPts.length > 0) {
       setModalPtsAndamento({
         record,
         outrosPts,
@@ -489,10 +534,14 @@ export default function PtsPacientesPage() {
   const renderAcoes = (record: AgendaItem) => {
     const status = record.cd_paciente != null ? ptsStatus[String(record.cd_paciente)] : null
     const meuPts = status?.meu_pts
+    const meusPts = status?.meus_pts && status.meus_pts.length > 0 ? status.meus_pts : meuPts ? [meuPts] : []
     const finalizado = meuPts?.fl_finalizado === 1
-    const temPTS = meuPts != null
+    const temPTS = meusPts.length > 0
     const semAtendimento = !record.cd_atendimento
     const nomePaciente = record.nm_paciente ?? 'paciente'
+    const podeCriarSegundo = !isConsulta && !semAtendimento && !!status?.pode_criar_segundo_pts
+    const modalidadeExistente = (meusPts[0]?.ds_modalidade || '').toUpperCase()
+    const proximaModalidadeLabel = modalidadeExistente === 'INDIVIDUAL' ? 'Grupo' : modalidadeExistente === 'GRUPO' ? 'Individual' : '2º PTS'
 
     const acaoLabel = isConsulta
       ? 'Ver PTS'
@@ -558,28 +607,124 @@ export default function PtsPacientesPage() {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <Tooltip
-            title={
-              semAtendimento
-                ? 'Aguardando recepção/atendimento (sem código de atendimento)'
-                : `${acaoLabel} de ${nomePaciente}`
-            }
-          >
-            <button
-              type="button"
-              disabled={semAtendimento}
-              onClick={() => abrirPTS(record)}
-              aria-label={
+          {meusPts.length > 1 ? (
+            meusPts.map((item) => {
+              const isFin = item.fl_finalizado === 1 || isConsulta
+              const modLabel = formatModalidadeCurta(item.ds_modalidade) || 'PTS'
+              const btnLabel = isFin ? `Ver ${modLabel}` : `Continuar ${modLabel}`
+              return (
+                <Tooltip
+                  key={item.id_pts}
+                  title={
+                    semAtendimento
+                      ? 'Aguardando recepção/atendimento (sem código de atendimento)'
+                      : `${btnLabel} (${item.ds_terapia || 'PTS'}) de ${nomePaciente}`
+                  }
+                >
+                  <button
+                    type="button"
+                    disabled={semAtendimento}
+                    onClick={() => abrirPTS(record, item, false)}
+                    aria-label={`${btnLabel} de ${nomePaciente}`}
+                    style={
+                      semAtendimento
+                        ? estiloBotaoPts
+                        : isFin
+                          ? {
+                              display: 'inline-flex',
+                              minHeight: 38,
+                              alignItems: 'center',
+                              gap: 6,
+                              padding: '0 10px',
+                              backgroundColor: '#ffffff',
+                              border: '2px solid #5568d3',
+                              borderRadius: 6,
+                              color: '#5568d3',
+                              fontSize: 13,
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                              fontFamily: 'inherit',
+                              whiteSpace: 'nowrap',
+                            }
+                          : {
+                              display: 'inline-flex',
+                              minHeight: 38,
+                              alignItems: 'center',
+                              gap: 6,
+                              padding: '0 10px',
+                              backgroundColor: '#5568d3',
+                              border: 'none',
+                              borderRadius: 6,
+                              color: '#ffffff',
+                              fontSize: 13,
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                              fontFamily: 'inherit',
+                              whiteSpace: 'nowrap',
+                            }
+                    }
+                  >
+                    <FileTextOutlined style={{ fontSize: 15 }} />
+                    <span>{btnLabel}</span>
+                  </button>
+                </Tooltip>
+              )
+            })
+          ) : (
+            <Tooltip
+              title={
                 semAtendimento
-                  ? `PTS indisponível para ${nomePaciente}: aguardando atendimento`
+                  ? 'Aguardando recepção/atendimento (sem código de atendimento)'
                   : `${acaoLabel} de ${nomePaciente}`
               }
-              style={estiloBotaoPts}
             >
-              <FileTextOutlined style={{ fontSize: 16 }} />
-              <span>{acaoLabel}</span>
-            </button>
-          </Tooltip>
+              <button
+                type="button"
+                disabled={semAtendimento}
+                onClick={() => abrirPTS(record)}
+                aria-label={
+                  semAtendimento
+                    ? `PTS indisponível para ${nomePaciente}: aguardando atendimento`
+                    : `${acaoLabel} de ${nomePaciente}`
+                }
+                style={estiloBotaoPts}
+              >
+                <FileTextOutlined style={{ fontSize: 16 }} />
+                <span>{acaoLabel}</span>
+              </button>
+            </Tooltip>
+          )}
+
+          {podeCriarSegundo && (
+            <Tooltip
+              title={`Iniciar 2º PTS (${proximaModalidadeLabel}) para ${nomePaciente} nesta vigência`}
+            >
+              <button
+                type="button"
+                onClick={() => abrirPTS(record, null, true)}
+                aria-label={`Iniciar 2º PTS (${proximaModalidadeLabel}) de ${nomePaciente}`}
+                style={{
+                  display: 'inline-flex',
+                  minHeight: 38,
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '0 12px',
+                  backgroundColor: '#5568d3',
+                  border: 'none',
+                  borderRadius: 6,
+                  color: '#ffffff',
+                  fontSize: 13,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  fontFamily: 'inherit',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                <PlusOutlined style={{ fontSize: 14 }} />
+                <span>2º PTS ({proximaModalidadeLabel})</span>
+              </button>
+            </Tooltip>
+          )}
 
           {record.cd_paciente != null && (
             <button

@@ -94,13 +94,53 @@ export interface OutroPtsStatus {
   fl_finalizado: number
 }
 
+export interface MeuPtsItem {
+  id_pts: number
+  fl_finalizado: number
+  dt_criacao: string | null
+  ds_modalidade?: 'INDIVIDUAL' | 'GRUPO' | 'PADRAO' | string
+  cd_terapia?: string | null
+  ds_terapia?: string | null
+  ds_tipo_atendimento?: string | null
+}
+
 export interface PtsStatusBatchItem {
-  meu_pts: {
-    id_pts: number
-    fl_finalizado: number
-    dt_criacao: string | null
-  } | null
+  meu_pts: MeuPtsItem | null
+  meus_pts?: MeuPtsItem[]
+  pode_criar_segundo_pts?: boolean
   outros_pts: OutroPtsStatus[]
+}
+
+export interface PtsFinalizadoResumo {
+  id_pts: number
+  ds_modalidade: 'INDIVIDUAL' | 'GRUPO' | 'PADRAO' | string
+  cd_terapia: string | null
+  ds_terapia: string | null
+  ds_tipo_atendimento: string | null
+}
+
+export interface PtsRestricoesTerapia {
+  permite_multiplo_pts: boolean
+  possui_pts_finalizado: boolean
+  pts_finalizados: PtsFinalizadoResumo[]
+  cd_terapias_usadas: string[]
+  ds_terapias_usadas: string[]
+  modalidades_usadas: string[]
+}
+
+export async function getPTSRestricoesTerapia(
+  cdPaciente: string | number,
+  vigencia?: string,
+  idPtsExcluir?: number | null,
+): Promise<PtsRestricoesTerapia> {
+  const params: Record<string, any> = {}
+  if (vigencia) params.vigencia = vigencia
+  if (idPtsExcluir != null) params.id_pts_excluir = idPtsExcluir
+  const { data } = await api.get<PtsRestricoesTerapia>(
+    `/pts/${cdPaciente}/restricoes-terapia`,
+    { params },
+  )
+  return data
 }
 
 export async function getPTSStatusBatch(cdPacientes: (number | string)[]): Promise<Record<string, PtsStatusBatchItem>> {

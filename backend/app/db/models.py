@@ -279,6 +279,7 @@ class PTS(Base):
     id_usuario = Column("ID_USUARIO", Integer, ForeignKey("FAV_TB_SILA_USUARIOS.ID_USUARIO"), nullable=False, index=True)
     
     ds_vigencia = Column("DS_VIGENCIA", String(7), nullable=False)
+    ds_modalidade = Column("DS_MODALIDADE", String(20))
     
     ds_queixa_principal = Column("DS_QUEIXA_PRINCIPAL", String(4000))
     

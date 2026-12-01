@@ -8,14 +8,23 @@ from pydantic import BaseModel
 
 from app.dependencies import get_db, get_current_user, require_escrita
 from app.db.models import User, PTS
-from app.schemas.pts import PTSCreate, PtsHistoricoSummaryOut, PtsProtocoloAplicadoOut
+from app.schemas.pts import (
+    PTSCreate,
+    PtsHistoricoSummaryOut,
+    PtsProtocoloAplicadoOut,
+    PtsRestricoesTerapiaOut,
+)
 from app.db.repositories.pts import (
+    PTSValidationError,
     create_pts,
     update_pts,
     get_pts_by_id,
     get_pts_status_batch,
     calcular_vigencia,
     get_protocolos_aplicados_paciente,
+    get_restricoes_terapia_pts,
+    usuario_permite_multiplo_pts,
+    validar_regras_multiplo_pts,
 )
 
 logger = logging.getLogger(__name__)
@@ -235,7 +244,41 @@ def status_batch(
     vigencia = calcular_vigencia()
     session = get_db_session(user, db)
     try:
-        return get_pts_status_batch(session, ids, vigencia, user.id_usuario)
+        return get_pts_status_batch(
+            session,
+            ids,
+            vigencia,
+            user.id_usuario,
+            permite_multiplo=usuario_permite_multiplo_pts(user),
+        )
+    finally:
+        if user.nm_login == 'testesoul':
+            session.close()
+
+
+@router.get(
+    "/{cd_paciente}/restricoes-terapia",
+    response_model=PtsRestricoesTerapiaOut,
+    summary="Retorna terapias e modalidades já finalizadas pelo profissional na vigência (blindagem do 2º PTS)",
+)
+def obter_restricoes_terapia(
+    cd_paciente: str,
+    vigencia: str | None = Query(default=None, description="Vigência no formato YYYY-MM (padrão: vigência atual)"),
+    id_pts_excluir: int | None = Query(default=None, description="ID do PTS em edição para desconsiderar"),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    session = get_db_session(user, db)
+    try:
+        vig = vigencia or calcular_vigencia()
+        return get_restricoes_terapia_pts(
+            session,
+            cd_paciente=str(cd_paciente),
+            vigencia=vig,
+            id_usuario=user.id_usuario,
+            user=user,
+            id_pts_excluir=id_pts_excluir,
+        )
     finally:
         if user.nm_login == 'testesoul':
             session.close()
@@ -253,9 +296,13 @@ def salvar_pts(
 ):
     try:
         session = get_db_session(user, db)
-        db_pts = create_pts(db=session, pts_data=pts_data, id_usuario=user.id_usuario)
+        db_pts = create_pts(db=session, pts_data=pts_data, id_usuario=user.id_usuario, user=user)
         session.commit()
         return {"status": "success", "mensagem": "PTS salvo com sucesso.", "id_pts": db_pts.id_pts}
+    except PTSValidationError as e:
+        if 'session' in locals():
+            session.rollback()
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         import traceback
         erro_real = str(e)
@@ -289,8 +336,11 @@ def atualizar_pts(
 ):
     session = get_db_session(user, db)
     try:
-        db_pts = update_pts(db=session, id_pts=id_pts, pts_data=pts_data)
+        db_pts = update_pts(db=session, id_pts=id_pts, pts_data=pts_data, user=user)
         return {"status": "success", "mensagem": "PTS atualizado com sucesso.", "id_pts": db_pts.id_pts}
+    except PTSValidationError as e:
+        session.rollback()
+        raise HTTPException(status_code=422, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
@@ -322,6 +372,32 @@ def finalizar_pts(
                 status_code=422,
                 detail="Usuário sem cd_prestador vinculado. Faça login novamente para sincronizar."
             )
+
+        # Blindagem no servidor antes de finalizar e inserir na fila de espera do MV
+        pts_atual = get_pts_by_id(session, id_pts)
+        if pts_atual is None:
+            raise HTTPException(status_code=404, detail=f"PTS {id_pts} não encontrado.")
+
+        terapias_atuais = [
+            (
+                str(t.cd_terapia).strip() if t.cd_terapia is not None else None,
+                t.ds_terapia,
+                t.ds_tipo_atendimento,
+            )
+            for t in (pts_atual.terapias_indicadas or [])
+        ]
+        try:
+            validar_regras_multiplo_pts(
+                session,
+                cd_paciente=str(pts_atual.cd_paciente),
+                vigencia=pts_atual.ds_vigencia,
+                id_usuario=pts_atual.id_usuario,
+                user=current_user,
+                terapias_itens=terapias_atuais,
+                id_pts_atual=id_pts,
+            )
+        except PTSValidationError as ve:
+            raise HTTPException(status_code=422, detail=str(ve))
 
         session.execute(
             text('BEGIN PRC_FAV_PTS_INSERE_FILA(:id_pts, :cd_prestador); END;'),

@@ -158,3 +158,21 @@ class PtsProtocoloAplicadoOut(BaseModel):
     pontuacao_formatada: str
     dominios: List[PtsProtocoloDominioScoreOut] = []
 
+
+class PtsFinalizadoResumoOut(BaseModel):
+    id_pts: int
+    ds_modalidade: str
+    cd_terapia: Optional[str] = None
+    ds_terapia: Optional[str] = None
+    ds_tipo_atendimento: Optional[str] = None
+
+
+class PtsRestricoesTerapiaOut(BaseModel):
+    permite_multiplo_pts: bool = False
+    possui_pts_finalizado: bool = False
+    pts_finalizados: List[PtsFinalizadoResumoOut] = []
+    cd_terapias_usadas: List[str] = []
+    ds_terapias_usadas: List[str] = []
+    modalidades_usadas: List[str] = []
+
+
